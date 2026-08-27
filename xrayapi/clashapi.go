@@ -93,9 +93,13 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		fileServer.ServeHTTP(w, r)
 	})
 
-	// 2. 基础配置与信息接口 (完全对齐 sing-box configs.go)
+	// 2. 基础配置与信息接口 (100% 对齐 sing-box configs.go)
 	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
-		jsonResponse(w, map[string]string{"version": "xray-core/nekoray", "premium": "false"})
+		jsonResponse(w, map[string]interface{}{
+			"version": "xray-core/nekoray",
+			"meta":    true,
+			"premium": true,
+		})
 	})
 	mux.HandleFunc("/configs", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleConfigs(w, r)
@@ -104,7 +108,7 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		cs.handleRules(w, r)
 	})
 	mux.HandleFunc("/providers/rules", func(w http.ResponseWriter, r *http.Request) {
-		jsonResponse(w, map[string]interface{}{"providers": map[string]interface{}{}})
+		jsonResponse(w, map[string]interface{}{"providers": []interface{}{}})
 	})
 	mux.HandleFunc("/memory", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleMemory(w, r)
@@ -273,18 +277,50 @@ func (cs *ClashServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request) {
-	tag := cs.GetSelectedTag()
-	if tag == "" {
-		tag = "proxy"
-	}
-	upTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", false)
-	downTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", false)
+	if websocket.IsWebSocketUpgrade(r) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
 
-	jsonResponse(w, map[string]interface{}{
-		"downloadTotal": downTotal,
-		"uploadTotal":   upTotal,
-		"connections":   []interface{}{},
-	})
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				tag := cs.GetSelectedTag()
+				if tag == "" {
+					tag = "proxy"
+				}
+				upTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", false)
+				downTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", false)
+				if err := c.WriteJSON(map[string]interface{}{
+					"downloadTotal": downTotal,
+					"uploadTotal":   upTotal,
+					"connections":   []interface{}{},
+				}); err != nil {
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
+	} else {
+		tag := cs.GetSelectedTag()
+		if tag == "" {
+			tag = "proxy"
+		}
+		upTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", false)
+		downTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", false)
+
+		jsonResponse(w, map[string]interface{}{
+			"downloadTotal": downTotal,
+			"uploadTotal":   upTotal,
+			"connections":   []interface{}{},
+		})
+	}
 }
 
 func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
