@@ -292,25 +292,50 @@ func (cs *ClashServer) handleProxyDetail(w http.ResponseWriter, r *http.Request)
 func (cs *ClashServer) handleDelay(w http.ResponseWriter, r *http.Request, name string) {
 	query := r.URL.Query()
 	testURL := query.Get("url")
+	if testURL == "" {
+		testURL = "https://www.gstatic.com/generate_204"
+	}
 	timeoutMs, _ := strconv.Atoi(query.Get("timeout"))
 	if timeoutMs <= 0 {
 		timeoutMs = 5000
 	}
 
-	httpClient := CreateHttpClient(cs.instance)
+	client := &http.Client{
+		Timeout: time.Duration(timeoutMs) * time.Millisecond,
+		Transport: &http.Transport{
+			TLSHandshakeTimeout:   4 * time.Second,
+			ResponseHeaderTimeout: 5 * time.Second,
+			IdleConnTimeout:       10 * time.Second,
+			DisableKeepAlives:     true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return DialOutboundContext(cs.instance, ctx, name, network, addr)
+			},
+		},
+	}
+
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
-	req, _ := http.NewRequestWithContext(ctx, "GET", testURL, nil)
-	resp, err := httpClient.Do(req)
+	req, err := http.NewRequestWithContext(ctx, "GET", testURL, nil)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		jsonResponse(w, map[string]string{"message": err.Error()})
+		return
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		w.WriteHeader(http.StatusGatewayTimeout)
 		jsonResponse(w, map[string]string{"message": err.Error()})
 		return
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
+
 	delay := int32(time.Since(start).Milliseconds())
+	if delay <= 0 {
+		delay = 1
+	}
 
 	cs.mu.Lock()
 	cs.delayHistory[name] = delay
