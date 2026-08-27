@@ -402,6 +402,9 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	} else {
 		randCarrier.PinnedPeerCertSha256 = nil
 	}
+	if c.Fingerprint == "unsafe" {
+		config.InsecureSkipVerify = true
+	}
 
 	for _, opt := range opts {
 		opt(config)
