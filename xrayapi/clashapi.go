@@ -33,6 +33,7 @@ type ClashServer struct {
 	addr         string
 	uiPath       string
 	selectedTag  string
+	mode         string
 	proxyTags    []string
 	delayHistory map[string]int32
 	mu           sync.RWMutex
@@ -58,6 +59,7 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		instance:     instance,
 		addr:         addr,
 		uiPath:       uiPath,
+		mode:         "rule",
 		proxyTags:    proxyTags,
 		delayHistory: make(map[string]int32),
 	}
@@ -70,7 +72,7 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 
 	mux := http.NewServeMux()
 
-	// 1. 静态 Web 面板
+	// 1. 静态 Web 面板 (Yacd / MetaCubeX Dash)
 	uiDir, _ := filepath.Abs(uiPath)
 	fileServer := http.FileServer(http.Dir(uiDir))
 	mux.HandleFunc("/ui/", func(w http.ResponseWriter, r *http.Request) {
@@ -81,12 +83,12 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		fileServer.ServeHTTP(w, r)
 	})
 
-	// 2. 基础接口
+	// 2. 基础配置与信息接口 (完全对齐 sing-box configs.go)
 	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, map[string]string{"version": "xray-core/nekoray", "premium": "false"})
 	})
 	mux.HandleFunc("/configs", func(w http.ResponseWriter, r *http.Request) {
-		jsonResponse(w, map[string]interface{}{"port": 1080, "socks-port": 1080, "mode": "rule", "allow-lan": true})
+		cs.handleConfigs(w, r)
 	})
 	mux.HandleFunc("/rules", func(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, map[string]interface{}{"rules": []string{}})
@@ -101,7 +103,7 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		jsonResponse(w, map[string]interface{}{"connections": []string{}, "downloadTotal": 0, "uploadTotal": 0})
 	})
 
-	// 3. 节点管理
+	// 3. 节点管理接口
 	mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleProxies(w, r)
 	})
@@ -112,7 +114,7 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		jsonResponse(w, map[string]interface{}{"providers": map[string]interface{}{}})
 	})
 
-	// 4. 实时统计 (WebSocket 支持)
+	// 4. 实时统计与日志接口 (同时支持 WebSocket 与 HTTP 流)
 	mux.HandleFunc("/traffic", func(w http.ResponseWriter, r *http.Request) {
 		if websocket.IsWebSocketUpgrade(r) {
 			cs.handleTrafficWS(w, r)
@@ -159,6 +161,19 @@ func (cs *ClashServer) Close() {
 	}
 }
 
+func (cs *ClashServer) GetMode() string {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.mode
+}
+
+func (cs *ClashServer) SetMode(mode string) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.mode = mode
+	fmt.Printf("[ClashAPI] Switched mode to: %s\n", mode)
+}
+
 func (cs *ClashServer) GetSelectedTag() string {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
@@ -169,7 +184,44 @@ func (cs *ClashServer) SetSelectedTag(tag string) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	cs.selectedTag = tag
-	fmt.Printf("[ClashAPI] Switched to: %s\n", tag)
+	fmt.Printf("[ClashAPI] Switched node to: %s\n", tag)
+}
+
+func (cs *ClashServer) handleConfigs(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPatch || r.Method == http.MethodPut {
+		var req struct {
+			Mode     string `json:"mode"`
+			LogLevel string `json:"log-level"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+			if req.Mode != "" {
+				cs.SetMode(req.Mode)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	mode := cs.GetMode()
+	if mode == "" {
+		mode = "rule"
+	}
+
+	jsonResponse(w, map[string]interface{}{
+		"port":         1080,
+		"socks-port":   1080,
+		"redir-port":   0,
+		"tproxy-port":  0,
+		"mixed-port":   1080,
+		"allow-lan":    true,
+		"bind-address": "*",
+		"mode":         mode,
+		"mode-list":    []string{"rule", "global", "direct"},
+		"log-level":    "info",
+		"ipv6":         true,
+		"sniffing":     true,
+		"tun":          map[string]interface{}{"enable": false},
+	})
 }
 
 func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
@@ -244,11 +296,6 @@ func (cs *ClashServer) handleDelay(w http.ResponseWriter, r *http.Request, name 
 	if timeoutMs <= 0 {
 		timeoutMs = 5000
 	}
-
-	// 简单实现：使用路由到指定节点的客户端测速
-	// 对于完美的单节点测速，需要 Xray Routing 支持根据 Tag 路由。
-	// 这里目前作为 Clash 占位返回快速成功或统一走当前连接。
-	// 为满足面板交互，我们进行一次基础连通性测试并存入 history。
 
 	httpClient := CreateHttpClient(cs.instance)
 	start := time.Now()
@@ -334,7 +381,6 @@ func (cs *ClashServer) handleTrafficHTTP(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-
 func (cs *ClashServer) handleLogsWS(w http.ResponseWriter, r *http.Request) {
 	c, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -413,7 +459,7 @@ func unzipToDir(zipFile, destDir string) error {
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)
