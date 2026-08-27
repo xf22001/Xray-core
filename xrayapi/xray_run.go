@@ -42,6 +42,18 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 			Tag      string `json:"tag"`
 			Protocol string `json:"protocol"`
 		} `json:"outbounds"`
+		Routing struct {
+			Rules []struct {
+				Type        string   `json:"type"`
+				Domain      []string `json:"domain"`
+				IP          []string `json:"ip"`
+				Port        string   `json:"port"`
+				Network     string   `json:"network"`
+				Protocol    []string `json:"protocol"`
+				OutboundTag string   `json:"outboundTag"`
+				BalancerTag string   `json:"balancerTag"`
+			} `json:"rules"`
+		} `json:"routing"`
 		Observatory struct {
 			SubjectSelector []string `json:"subjectSelector"`
 		} `json:"observatory"`
@@ -58,13 +70,32 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 
 	var proxyTags []string
 	if len(rawCfg.Observatory.SubjectSelector) > 0 {
-		// 优先采用负载均衡筛选好的可选节点（已自动过滤链式代理的中间 relay 节点）
 		proxyTags = rawCfg.Observatory.SubjectSelector
 	} else {
 		for _, ob := range rawCfg.Outbounds {
 			if ob.Tag != "direct" && ob.Tag != "block" && ob.Tag != "dns-out" && !strings.HasSuffix(ob.Tag, "_relay") {
 				proxyTags = append(proxyTags, ob.Tag)
 			}
+		}
+	}
+
+	var rules []ClashRule
+	for _, r := range rawCfg.Routing.Rules {
+		target := r.OutboundTag
+		if target == "" {
+			target = r.BalancerTag
+		}
+		if target == "" {
+			target = "proxy"
+		}
+		for _, d := range r.Domain {
+			rules = append(rules, ClashRule{Type: "Domain", Payload: d, Proxy: target})
+		}
+		for _, ip := range r.IP {
+			rules = append(rules, ClashRule{Type: "IPCIDR", Payload: ip, Proxy: target})
+		}
+		if r.Network != "" {
+			rules = append(rules, ClashRule{Type: "Network", Payload: r.Network, Proxy: target})
 		}
 	}
 
@@ -82,7 +113,7 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 		downloadURL = "https://mirror.ghproxy.com/https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
 	}
 
-	go StartClashServer(instance, addr, uiPath, downloadURL, proxyTags)
+	go StartClashServer(instance, addr, uiPath, downloadURL, proxyTags, rules)
 
 	return instance, nil
 }

@@ -2,6 +2,7 @@ package xrayapi
 
 import (
 	"archive/zip"
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,12 @@ var (
 	}
 )
 
+type ClashRule struct {
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+	Proxy   string `json:"proxy"`
+}
+
 type ClashServer struct {
 	server       *http.Server
 	instance     *core.Instance
@@ -35,11 +43,12 @@ type ClashServer struct {
 	selectedTag  string
 	mode         string
 	proxyTags    []string
+	rules        []ClashRule
 	delayHistory map[string]int32
 	mu           sync.RWMutex
 }
 
-func StartClashServer(instance *core.Instance, addr string, uiPath string, downloadURL string, proxyTags []string) (*ClashServer, error) {
+func StartClashServer(instance *core.Instance, addr string, uiPath string, downloadURL string, proxyTags []string, rules []ClashRule) (*ClashServer, error) {
 	clashMu.Lock()
 	defer clashMu.Unlock()
 
@@ -61,6 +70,7 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		uiPath:       uiPath,
 		mode:         "rule",
 		proxyTags:    proxyTags,
+		rules:        rules,
 		delayHistory: make(map[string]int32),
 	}
 
@@ -91,16 +101,16 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		cs.handleConfigs(w, r)
 	})
 	mux.HandleFunc("/rules", func(w http.ResponseWriter, r *http.Request) {
-		jsonResponse(w, map[string]interface{}{"rules": []string{}})
+		cs.handleRules(w, r)
 	})
 	mux.HandleFunc("/providers/rules", func(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, map[string]interface{}{"providers": map[string]interface{}{}})
 	})
 	mux.HandleFunc("/memory", func(w http.ResponseWriter, r *http.Request) {
-		jsonResponse(w, map[string]interface{}{"inuse": 0, "os": 0})
+		cs.handleMemory(w, r)
 	})
 	mux.HandleFunc("/connections", func(w http.ResponseWriter, r *http.Request) {
-		jsonResponse(w, map[string]interface{}{"connections": []string{}, "downloadTotal": 0, "uploadTotal": 0})
+		cs.handleConnections(w, r)
 	})
 
 	// 3. 节点管理接口
@@ -116,18 +126,10 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 
 	// 4. 实时统计与日志接口 (同时支持 WebSocket 与 HTTP 流)
 	mux.HandleFunc("/traffic", func(w http.ResponseWriter, r *http.Request) {
-		if websocket.IsWebSocketUpgrade(r) {
-			cs.handleTrafficWS(w, r)
-		} else {
-			cs.handleTrafficHTTP(w, r)
-		}
+		cs.handleTraffic(w, r)
 	})
 	mux.HandleFunc("/logs", func(w http.ResponseWriter, r *http.Request) {
-		if websocket.IsWebSocketUpgrade(r) {
-			cs.handleLogsWS(w, r)
-		} else {
-			cs.handleLogsHTTP(w, r)
-		}
+		cs.handleLogs(w, r)
 	})
 
 	server := &http.Server{
@@ -221,6 +223,67 @@ func (cs *ClashServer) handleConfigs(w http.ResponseWriter, r *http.Request) {
 		"ipv6":         true,
 		"sniffing":     true,
 		"tun":          map[string]interface{}{"enable": false},
+	})
+}
+
+func (cs *ClashServer) handleRules(w http.ResponseWriter, r *http.Request) {
+	cs.mu.RLock()
+	rules := cs.rules
+	cs.mu.RUnlock()
+
+	jsonResponse(w, map[string]interface{}{
+		"rules": rules,
+	})
+}
+
+func (cs *ClashServer) handleMemory(w http.ResponseWriter, r *http.Request) {
+	if websocket.IsWebSocketUpgrade(r) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				if err := c.WriteJSON(map[string]uint64{
+					"inuse":   m.Alloc,
+					"oslimit": 0,
+				}); err != nil {
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
+	} else {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		jsonResponse(w, map[string]uint64{
+			"inuse":   m.Alloc,
+			"oslimit": 0,
+		})
+	}
+}
+
+func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request) {
+	tag := cs.GetSelectedTag()
+	if tag == "" {
+		tag = "proxy"
+	}
+	upTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", false)
+	downTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", false)
+
+	jsonResponse(w, map[string]interface{}{
+		"downloadTotal": downTotal,
+		"uploadTotal":   upTotal,
+		"connections":   []interface{}{},
 	})
 }
 
@@ -344,85 +407,130 @@ func (cs *ClashServer) handleDelay(w http.ResponseWriter, r *http.Request, name 
 	jsonResponse(w, map[string]int32{"delay": delay})
 }
 
-func (cs *ClashServer) handleTrafficWS(w http.ResponseWriter, r *http.Request) {
-	c, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer c.Close()
+func (cs *ClashServer) handleTraffic(w http.ResponseWriter, r *http.Request) {
+	if websocket.IsWebSocketUpgrade(r) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
 
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
 
-	for {
-		select {
-		case <-ticker.C:
-			tag := cs.GetSelectedTag()
-			if tag == "" {
-				tag = "proxy"
-			}
-			up, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", true)
-			down, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", true)
-			if err := c.WriteJSON(map[string]int64{"up": up, "down": down}); err != nil {
+		for {
+			select {
+			case <-ticker.C:
+				tag := cs.GetSelectedTag()
+				if tag == "" {
+					tag = "proxy"
+				}
+				up, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", true)
+				down, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", true)
+				if err := c.WriteJSON(map[string]int64{"up": up, "down": down}); err != nil {
+					return
+				}
+			case <-r.Context().Done():
 				return
 			}
-		case <-r.Context().Done():
+		}
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Transfer-Encoding", "chunked")
+
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "Streaming unsupported!", http.StatusInternalServerError)
 			return
 		}
-	}
-}
 
-func (cs *ClashServer) handleTrafficHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Transfer-Encoding", "chunked")
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming unsupported!", http.StatusInternalServerError)
-		return
-	}
-
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			tag := cs.GetSelectedTag()
-			if tag == "" {
-				tag = "proxy"
+		for {
+			select {
+			case <-ticker.C:
+				tag := cs.GetSelectedTag()
+				if tag == "" {
+					tag = "proxy"
+				}
+				up, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", true)
+				down, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", true)
+				data, _ := json.Marshal(map[string]int64{
+					"up":   up,
+					"down": down,
+				})
+				fmt.Fprintf(w, "%s\n", data)
+				flusher.Flush()
+			case <-r.Context().Done():
+				return
 			}
-			up, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", true)
-			down, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", true)
-			data, _ := json.Marshal(map[string]int64{
-				"up":   up,
-				"down": down,
-			})
-			fmt.Fprintf(w, "%s\n", data)
-			flusher.Flush()
-		case <-r.Context().Done():
+		}
+	}
+}
+
+func (cs *ClashServer) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if websocket.IsWebSocketUpgrade(r) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
 			return
 		}
-	}
-}
+		defer c.Close()
 
-func (cs *ClashServer) handleLogsWS(w http.ResponseWriter, r *http.Request) {
-	c, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer c.Close()
+		// 1. 发送初始日志提示
+		_ = c.WriteJSON(map[string]string{
+			"type":    "info",
+			"payload": fmt.Sprintf("[Xray] Core initialized, %d proxy outbounds and %d rules loaded", len(cs.proxyTags), len(cs.rules)),
+		})
 
-	c.WriteJSON(map[string]string{"type": "info", "payload": "Connected to Xray-core log stream"})
-	for {
-		if _, _, err := c.ReadMessage(); err != nil {
-			break
+		// 2. 尝试从 neko.log 持续读取最新日志推送
+		var lastPos int64 = 0
+		if info, err := os.Stat("neko.log"); err == nil {
+			if info.Size() > 4096 {
+				lastPos = info.Size() - 4096
+			}
 		}
-	}
-}
 
-func (cs *ClashServer) handleLogsHTTP(w http.ResponseWriter, r *http.Request) {
-	jsonResponse(w, map[string]string{"type": "info", "payload": "HTTP log stream not implemented"})
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				file, err := os.Open("neko.log")
+				if err == nil {
+					file.Seek(lastPos, io.SeekStart)
+					scanner := bufio.NewScanner(file)
+					for scanner.Scan() {
+						line := scanner.Text()
+						if strings.TrimSpace(line) != "" {
+							logType := "info"
+							if strings.Contains(line, "[Warning]") {
+								logType = "warning"
+							} else if strings.Contains(line, "[Error]") {
+								logType = "error"
+							} else if strings.Contains(line, "[Debug]") {
+								logType = "debug"
+							}
+							_ = c.WriteJSON(map[string]string{
+								"type":    logType,
+								"payload": line,
+							})
+						}
+					}
+					lastPos, _ = file.Seek(0, io.SeekCurrent)
+					file.Close()
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
+	} else {
+		jsonResponse(w, map[string]string{
+			"type":    "info",
+			"payload": "Please connect via WebSocket (ws://) to stream real-time logs",
+		})
+	}
 }
 
 func (cs *ClashServer) checkAndDownloadUI(downloadURL string) {
