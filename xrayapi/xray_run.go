@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	v2net "github.com/xtls/xray-core/common/net"
@@ -41,6 +42,9 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 			Tag      string `json:"tag"`
 			Protocol string `json:"protocol"`
 		} `json:"outbounds"`
+		Observatory struct {
+			SubjectSelector []string `json:"subjectSelector"`
+		} `json:"observatory"`
 		Experimental struct {
 			ClashAPI struct {
 				ExternalController    string `json:"external_controller"`
@@ -53,9 +57,14 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 	_ = json.Unmarshal(nekoConfigContent, &rawCfg)
 
 	var proxyTags []string
-	for _, ob := range rawCfg.Outbounds {
-		if ob.Tag != "direct" && ob.Tag != "block" && ob.Tag != "dns-out" {
-			proxyTags = append(proxyTags, ob.Tag)
+	if len(rawCfg.Observatory.SubjectSelector) > 0 {
+		// 优先采用负载均衡筛选好的可选节点（已自动过滤链式代理的中间 relay 节点）
+		proxyTags = rawCfg.Observatory.SubjectSelector
+	} else {
+		for _, ob := range rawCfg.Outbounds {
+			if ob.Tag != "direct" && ob.Tag != "block" && ob.Tag != "dns-out" && !strings.HasSuffix(ob.Tag, "_relay") {
+				proxyTags = append(proxyTags, ob.Tag)
+			}
 		}
 	}
 
