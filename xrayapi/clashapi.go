@@ -117,12 +117,18 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		cs.handleConnections(w, r)
 	})
 
-	// 3. 节点管理接口
+	// 3. 节点与分组管理接口 (/proxies & /group)
 	mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleProxies(w, r)
 	})
 	mux.HandleFunc("/proxies/", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleProxyDetail(w, r)
+	})
+	mux.HandleFunc("/group", func(w http.ResponseWriter, r *http.Request) {
+		cs.handleGroups(w, r)
+	})
+	mux.HandleFunc("/group/", func(w http.ResponseWriter, r *http.Request) {
+		cs.handleGroupDetail(w, r)
 	})
 	mux.HandleFunc("/providers/proxies", func(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, map[string]interface{}{"providers": map[string]interface{}{}})
@@ -321,6 +327,106 @@ func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request)
 			"connections":   []interface{}{},
 		})
 	}
+}
+
+
+func (cs *ClashServer) handleGroups(w http.ResponseWriter, r *http.Request) {
+	cs.handleProxies(w, r)
+}
+
+func (cs *ClashServer) handleGroupDetail(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/group/")
+	parts := strings.Split(path, "/")
+	name := parts[0]
+
+	// 响应 /group/{name}/delay 测速指令（UI 闪电图标批量并发测速）
+	if len(parts) > 1 && parts[1] == "delay" {
+		cs.handleGroupDelay(w, r)
+		return
+	}
+
+	jsonResponse(w, map[string]interface{}{
+		"name": name,
+		"type": "Selector",
+		"now":  cs.GetSelectedTag(),
+		"all":  cs.proxyTags,
+	})
+}
+
+// 批量并行测试所有节点 (完全对齐 sing-box getGroupDelay 10并发设计)
+func (cs *ClashServer) handleGroupDelay(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	testURL := query.Get("url")
+	if testURL == "" {
+		testURL = "https://www.gstatic.com/generate_204"
+	}
+	timeoutMs, _ := strconv.Atoi(query.Get("timeout"))
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+
+	cs.mu.RLock()
+	tags := append([]string{}, cs.proxyTags...)
+	cs.mu.RUnlock()
+
+	result := make(map[string]int32)
+	var resMu sync.Mutex
+
+	// 使用 10 并发 Goroutine 批量并行测速
+	semaphore := make(chan struct{}, 10)
+	var wg sync.WaitGroup
+
+	for _, tag := range tags {
+		wg.Add(1)
+		go func(nodeTag string) {
+			defer wg.Done()
+			semaphore <- struct{}{}
+			defer func() { <-semaphore }()
+
+			client := &http.Client{
+				Timeout: time.Duration(timeoutMs) * time.Millisecond,
+				Transport: &http.Transport{
+					TLSHandshakeTimeout:   4 * time.Second,
+					ResponseHeaderTimeout: 5 * time.Second,
+					IdleConnTimeout:       10 * time.Second,
+					DisableKeepAlives:     true,
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return DialOutboundContext(cs.instance, ctx, nodeTag, network, addr)
+					},
+				},
+			}
+
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+			defer cancel()
+
+			req, err := http.NewRequestWithContext(ctx, "GET", testURL, nil)
+			if err != nil {
+				return
+			}
+
+			resp, err := client.Do(req)
+			if err != nil {
+				return
+			}
+			_ = resp.Body.Close()
+
+			delay := int32(time.Since(start).Milliseconds())
+			if delay <= 0 {
+				delay = 1
+			}
+
+			resMu.Lock()
+			result[nodeTag] = delay
+			cs.mu.Lock()
+			cs.delayHistory[nodeTag] = delay
+			cs.mu.Unlock()
+			resMu.Unlock()
+		}(tag)
+	}
+
+	wg.Wait()
+	jsonResponse(w, result)
 }
 
 func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
