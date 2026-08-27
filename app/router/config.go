@@ -1,6 +1,7 @@
 package router
 
 import (
+	"github.com/xtls/xray-core/core"
 	"context"
 	"regexp"
 	"strings"
@@ -20,6 +21,11 @@ type Rule struct {
 
 func (r *Rule) GetTag() (string, error) {
 	if r.Balancer != nil {
+		if core.GetManualSelectorTag != nil {
+			if manualTag := core.GetManualSelectorTag(); manualTag != "" && manualTag != "auto" {
+				return manualTag, nil
+			}
+		}
 		return r.Balancer.PickOutbound()
 	}
 	return r.Tag, nil

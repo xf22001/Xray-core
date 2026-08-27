@@ -1,6 +1,8 @@
 package core
 
 import (
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/common/net"
 	"context"
 	"reflect"
 	"sync"
@@ -20,6 +22,8 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 var OnInstanceClose func()
+var GetManualSelectorTag func() string
+var WrapTrackedLink func(ctx context.Context, link *transport.Link, dest net.Destination, tag string) *transport.Link
 
 
 // Server is an instance of Xray. At any time, there must be at most one Server instance running.

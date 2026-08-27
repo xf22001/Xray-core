@@ -156,8 +156,11 @@ func DialOutboundContext(instance *core.Instance, ctx context.Context, tag strin
 	} else {
 		readerOpt = cnc.ConnectionOutputMultiUDP(link.Reader)
 	}
-	rawConn := cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), readerOpt)
-	return WrapTrackedConn(rawConn, network, addr, "Match", tag), nil
+	
+	
+	// Track connections for internal probes (optional but good for consistency)
+	trackedLink := WrapTrackedLink(ctx, link, dest, tag)
+	return cnc.NewConnection(cnc.ConnectionInputMulti(trackedLink.Writer), readerOpt), nil
 }
 
 // GetNekoStats reads a stats counter of the instance.
