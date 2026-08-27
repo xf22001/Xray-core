@@ -51,3 +51,11 @@ func ToBackgroundDetachedContext(ctx context.Context) context.Context {
 	instance := MustFromContext(ctx)
 	return toContext(context.Background(), instance)
 }
+
+// WithContext returns a context that carries the given instance, so that
+// internal components (e.g. outbound handler) can retrieve it via
+// MustFromContext. It is the exported counterpart of the unexported toContext,
+// intended for the embedded (non-CLI) usage via the xrayapi package.
+func WithContext(ctx context.Context, v *Instance) context.Context {
+	return toContext(ctx, v)
+}
