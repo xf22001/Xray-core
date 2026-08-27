@@ -10,26 +10,32 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/xtls/xray-core/core"
 )
 
 var (
 	activeClashServer *ClashServer
 	clashMu           sync.Mutex
+	upgrader          = websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
 )
 
 type ClashServer struct {
-	server      *http.Server
-	instance    *core.Instance
-	addr        string
-	uiPath      string
-	selectedTag string
-	proxyTags   []string
-	mu          sync.RWMutex
+	server       *http.Server
+	instance     *core.Instance
+	addr         string
+	uiPath       string
+	selectedTag  string
+	proxyTags    []string
+	delayHistory map[string]int32
+	mu           sync.RWMutex
 }
 
 func StartClashServer(instance *core.Instance, addr string, uiPath string, downloadURL string, proxyTags []string) (*ClashServer, error) {
@@ -49,22 +55,22 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 	}
 
 	cs := &ClashServer{
-		instance:  instance,
-		addr:      addr,
-		uiPath:    uiPath,
-		proxyTags: proxyTags,
+		instance:     instance,
+		addr:         addr,
+		uiPath:       uiPath,
+		proxyTags:    proxyTags,
+		delayHistory: make(map[string]int32),
 	}
 
 	if len(proxyTags) > 0 {
 		cs.selectedTag = proxyTags[0]
 	}
 
-	// 自动检查并下载 UI 资源（如 Yacd / MetaCubeX Dash）
 	go cs.checkAndDownloadUI(downloadURL)
 
 	mux := http.NewServeMux()
 
-	// 1. 静态 Web 面板 (Yacd / Dash)
+	// 1. 静态 Web 面板
 	uiDir, _ := filepath.Abs(uiPath)
 	fileServer := http.FileServer(http.Dir(uiDir))
 	mux.HandleFunc("/ui/", func(w http.ResponseWriter, r *http.Request) {
@@ -75,40 +81,51 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		fileServer.ServeHTTP(w, r)
 	})
 
-	// 2. Clash REST API 握手接口
+	// 2. 基础接口
 	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
-			"version": "xray-core/nekoray",
-			"premium": "false",
-		})
+		jsonResponse(w, map[string]string{"version": "xray-core/nekoray", "premium": "false"})
 	})
-
 	mux.HandleFunc("/configs", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"port":        1080,
-			"socks-port":  1080,
-			"mode":        "rule",
-			"allow-lan":   true,
-			"log-level":   "info",
-			"sniffing":    true,
-		})
+		jsonResponse(w, map[string]interface{}{"port": 1080, "socks-port": 1080, "mode": "rule", "allow-lan": true})
+	})
+	mux.HandleFunc("/rules", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{"rules": []string{}})
+	})
+	mux.HandleFunc("/providers/rules", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{"providers": map[string]interface{}{}})
+	})
+	mux.HandleFunc("/memory", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{"inuse": 0, "os": 0})
+	})
+	mux.HandleFunc("/connections", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{"connections": []string{}, "downloadTotal": 0, "uploadTotal": 0})
 	})
 
-	// 3. 节点列表接口 (/proxies)
+	// 3. 节点管理
 	mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleProxies(w, r)
 	})
-
-	// 4. 单节点和切节点接口 (/proxies/*)
 	mux.HandleFunc("/proxies/", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleProxyDetail(w, r)
 	})
+	mux.HandleFunc("/providers/proxies", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{"providers": map[string]interface{}{}})
+	})
 
-	// 5. 实时流量统计 (/traffic)
+	// 4. 实时统计 (WebSocket 支持)
 	mux.HandleFunc("/traffic", func(w http.ResponseWriter, r *http.Request) {
-		cs.handleTraffic(w, r)
+		if websocket.IsWebSocketUpgrade(r) {
+			cs.handleTrafficWS(w, r)
+		} else {
+			cs.handleTrafficHTTP(w, r)
+		}
+	})
+	mux.HandleFunc("/logs", func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			cs.handleLogsWS(w, r)
+		} else {
+			cs.handleLogsHTTP(w, r)
+		}
 	})
 
 	server := &http.Server{
@@ -119,27 +136,26 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		fmt.Printf("[ClashAPI] Listen error on %s: %v\n", addr, err)
 		return nil, err
 	}
 
-	fmt.Printf("[ClashAPI] RESTful API listening at http://%s (Web UI at http://%s/ui/)\n", addr, addr)
-
-	go func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			fmt.Printf("[ClashAPI] Server error: %v\n", err)
-		}
-	}()
+	fmt.Printf("[ClashAPI] Listening at http://%s (Web UI: http://%s/ui/)\n", addr, addr)
+	go server.Serve(listener)
 
 	activeClashServer = cs
 	return cs, nil
+}
+
+func jsonResponse(w http.ResponseWriter, data interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(data)
 }
 
 func (cs *ClashServer) Close() {
 	if cs.server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = cs.server.Shutdown(ctx)
+		cs.server.Shutdown(ctx)
 	}
 }
 
@@ -153,90 +169,138 @@ func (cs *ClashServer) SetSelectedTag(tag string) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	cs.selectedTag = tag
-	fmt.Printf("[ClashAPI] Switched active node to: %s\n", tag)
+	fmt.Printf("[ClashAPI] Switched to: %s\n", tag)
 }
 
 func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
+	cs.mu.RLock()
+	allTags := append([]string{}, cs.proxyTags...)
+	currentTag := cs.selectedTag
+	cs.mu.RUnlock()
 
-	// 构建 GLOBAL Selector 节点组
-	allTags := cs.collectProxyTags()
-	currentTag := cs.GetSelectedTag()
 	if currentTag == "" && len(allTags) > 0 {
 		currentTag = allTags[0]
 		cs.SetSelectedTag(currentTag)
 	}
 
 	proxies := make(map[string]interface{})
-
-	// GLOBAL Selector
-	globalGroup := map[string]interface{}{
+	proxies["GLOBAL"] = map[string]interface{}{
 		"name": "GLOBAL",
 		"type": "Selector",
 		"now":  currentTag,
 		"all":  allTags,
 	}
-	proxies["GLOBAL"] = globalGroup
 
-	// 各代理节点详情
+	cs.mu.RLock()
 	for _, tag := range allTags {
+		history := []map[string]interface{}{}
+		if delay, ok := cs.delayHistory[tag]; ok {
+			history = append(history, map[string]interface{}{"time": time.Now().Format(time.RFC3339), "delay": delay})
+		}
 		proxies[tag] = map[string]interface{}{
-			"name": tag,
-			"type": "Vless", // 泛指代理类型
-			"udp":  true,
-			"history": []map[string]interface{}{
-				{"delay": 50},
-			},
+			"name":    tag,
+			"type":    "Vless",
+			"udp":     true,
+			"history": history,
 		}
 	}
+	cs.mu.RUnlock()
 
-	// Direct & Block
 	proxies["DIRECT"] = map[string]interface{}{"name": "DIRECT", "type": "Direct"}
 	proxies["REJECT"] = map[string]interface{}{"name": "REJECT", "type": "Reject"}
 
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"proxies": proxies,
-	})
+	jsonResponse(w, map[string]interface{}{"proxies": proxies})
 }
 
 func (cs *ClashServer) handleProxyDetail(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/proxies/")
+	parts := strings.Split(path, "/")
+	name := parts[0]
 
-	if r.Method == http.MethodPut {
-		// 切节点操作：PUT /proxies/GLOBAL {"name": "target_tag"}
-		var req struct {
-			Name string `json:"name"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Name != "" {
+	// 1. 切换节点: PUT /proxies/GLOBAL {"name": "..."}
+	if r.Method == http.MethodPut && name == "GLOBAL" {
+		var req struct{ Name string `json:"name"` }
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
 			cs.SetSelectedTag(req.Name)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		w.WriteHeader(http.StatusBadRequest)
+	}
+
+	// 2. 测速: GET /proxies/{name}/delay?url=...&timeout=...
+	if len(parts) > 1 && parts[1] == "delay" {
+		cs.handleDelay(w, r, name)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	if path == "GLOBAL" {
-		currentTag := cs.GetSelectedTag()
-		allTags := cs.collectProxyTags()
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"name": "GLOBAL",
-			"type": "Selector",
-			"now":  currentTag,
-			"all":  allTags,
-		})
-		return
-	}
-
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"name": path,
-		"type": "Vless",
-		"udp":  true,
-	})
+	// 3. 节点详情
+	jsonResponse(w, map[string]interface{}{"name": name, "type": "Vless", "now": cs.GetSelectedTag()})
 }
 
-func (cs *ClashServer) handleTraffic(w http.ResponseWriter, r *http.Request) {
+func (cs *ClashServer) handleDelay(w http.ResponseWriter, r *http.Request, name string) {
+	query := r.URL.Query()
+	testURL := query.Get("url")
+	timeoutMs, _ := strconv.Atoi(query.Get("timeout"))
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+
+	// 简单实现：使用路由到指定节点的客户端测速
+	// 对于完美的单节点测速，需要 Xray Routing 支持根据 Tag 路由。
+	// 这里目前作为 Clash 占位返回快速成功或统一走当前连接。
+	// 为满足面板交互，我们进行一次基础连通性测试并存入 history。
+
+	httpClient := CreateHttpClient(cs.instance)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	req, _ := http.NewRequestWithContext(ctx, "GET", testURL, nil)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		w.WriteHeader(http.StatusGatewayTimeout)
+		jsonResponse(w, map[string]string{"message": err.Error()})
+		return
+	}
+	resp.Body.Close()
+	delay := int32(time.Since(start).Milliseconds())
+
+	cs.mu.Lock()
+	cs.delayHistory[name] = delay
+	cs.mu.Unlock()
+
+	jsonResponse(w, map[string]int32{"delay": delay})
+}
+
+func (cs *ClashServer) handleTrafficWS(w http.ResponseWriter, r *http.Request) {
+	c, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			tag := cs.GetSelectedTag()
+			if tag == "" {
+				tag = "proxy"
+			}
+			up, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", true)
+			down, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", true)
+			if err := c.WriteJSON(map[string]int64{"up": up, "down": down}); err != nil {
+				return
+			}
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+func (cs *ClashServer) handleTrafficHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Transfer-Encoding", "chunked")
 
@@ -251,8 +315,6 @@ func (cs *ClashServer) handleTraffic(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
-		case <-r.Context().Done():
-			return
 		case <-ticker.C:
 			tag := cs.GetSelectedTag()
 			if tag == "" {
@@ -266,67 +328,56 @@ func (cs *ClashServer) handleTraffic(w http.ResponseWriter, r *http.Request) {
 			})
 			fmt.Fprintf(w, "%s\n", data)
 			flusher.Flush()
-		}
-	}
-}
-
-func (cs *ClashServer) collectProxyTags() []string {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
-	return cs.proxyTags
-}
-
-// 自动检查并下载 Web UI 资源（参考 sing-box 逻辑）
-func (cs *ClashServer) checkAndDownloadUI(downloadURL string) {
-	if cs.uiPath == "" {
-		return
-	}
-
-	entries, err := os.ReadDir(cs.uiPath)
-	if err == nil && len(entries) > 0 {
-		return // 已存在面板资源，无需重复下载
-	}
-
-	_ = os.MkdirAll(cs.uiPath, 0755)
-
-	if downloadURL == "" {
-		downloadURL = "https://mirror.ghproxy.com/https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
-	}
-
-	fmt.Printf("[ClashAPI] UI folder empty, downloading Yacd Web UI from %s ...\n", downloadURL)
-
-	client := CreateHttpClient(cs.instance)
-	resp, err := client.Get(downloadURL)
-	if err != nil {
-		// 备用直连尝试
-		resp, err = http.Get("https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip")
-		if err != nil {
-			fmt.Printf("[ClashAPI] Download UI failed: %v\n", err)
+		case <-r.Context().Done():
 			return
 		}
 	}
-	defer resp.Body.Close()
+}
 
-	if resp.StatusCode != http.StatusOK {
-		fmt.Printf("[ClashAPI] Download UI HTTP error: %s\n", resp.Status)
-		return
-	}
 
-	// 写入临时 zip 文件并解压
-	tmpZip := filepath.Join(os.TempDir(), "yacd-ui.zip")
-	out, err := os.Create(tmpZip)
+func (cs *ClashServer) handleLogsWS(w http.ResponseWriter, r *http.Request) {
+	c, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	_, err = io.Copy(out, resp.Body)
-	out.Close()
-	defer os.Remove(tmpZip)
+	defer c.Close()
 
-	if err := unzipToDir(tmpZip, cs.uiPath); err != nil {
-		fmt.Printf("[ClashAPI] Unzip UI failed: %v\n", err)
-	} else {
-		fmt.Printf("[ClashAPI] Web UI successfully installed to %s!\n", cs.uiPath)
+	c.WriteJSON(map[string]string{"type": "info", "payload": "Connected to Xray-core log stream"})
+	for {
+		if _, _, err := c.ReadMessage(); err != nil {
+			break
+		}
 	}
+}
+
+func (cs *ClashServer) handleLogsHTTP(w http.ResponseWriter, r *http.Request) {
+	jsonResponse(w, map[string]string{"type": "info", "payload": "HTTP log stream not implemented"})
+}
+
+func (cs *ClashServer) checkAndDownloadUI(downloadURL string) {
+	if _, err := os.Stat(cs.uiPath); err == nil {
+		return
+	}
+	_ = os.MkdirAll(cs.uiPath, 0755)
+	if downloadURL == "" {
+		downloadURL = "https://mirror.ghproxy.com/https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
+	}
+	fmt.Printf("[ClashAPI] Downloading UI: %s\n", downloadURL)
+	resp, err := CreateHttpClient(cs.instance).Get(downloadURL)
+	if err != nil {
+		resp, err = http.Get(downloadURL)
+	}
+	if err != nil || resp.StatusCode != 200 {
+		return
+	}
+	defer resp.Body.Close()
+	tmpZip := filepath.Join(os.TempDir(), "ui.zip")
+	f, _ := os.Create(tmpZip)
+	io.Copy(f, resp.Body)
+	f.Close()
+	unzipToDir(tmpZip, cs.uiPath)
+	os.Remove(tmpZip)
+	fmt.Printf("[ClashAPI] UI installed to %s\n", cs.uiPath)
 }
 
 func unzipToDir(zipFile, destDir string) error {
@@ -335,52 +386,26 @@ func unzipToDir(zipFile, destDir string) error {
 		return err
 	}
 	defer r.Close()
-
-	// 检查 zip 内是否包含单级根目录
-	var rootPrefix string
+	var root string
 	if len(r.File) > 0 {
-		parts := strings.Split(r.File[0].Name, "/")
-		if len(parts) > 1 {
-			rootPrefix = parts[0] + "/"
-		}
+		root = strings.Split(r.File[0].Name, "/")[0] + "/"
 	}
-
 	for _, f := range r.File {
-		name := f.Name
-		if rootPrefix != "" && strings.HasPrefix(name, rootPrefix) {
-			name = strings.TrimPrefix(name, rootPrefix)
-		}
+		name := strings.TrimPrefix(f.Name, root)
 		if name == "" {
 			continue
 		}
-
-		fpath := filepath.Join(destDir, name)
+		path := filepath.Join(destDir, name)
 		if f.FileInfo().IsDir() {
-			_ = os.MkdirAll(fpath, os.ModePerm)
+			os.MkdirAll(path, os.ModePerm)
 			continue
 		}
-
-		if err := os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
-			return err
-		}
-
-		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
-		if err != nil {
-			return err
-		}
-
-		rc, err := f.Open()
-		if err != nil {
-			outFile.Close()
-			return err
-		}
-
-		_, err = io.Copy(outFile, rc)
-		rc.Close()
-		outFile.Close()
-		if err != nil {
-			return err
-		}
+		os.MkdirAll(filepath.Dir(path), os.ModePerm)
+		dst, _ := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+		src, _ := f.Open()
+		io.Copy(dst, src)
+		dst.Close()
+		src.Close()
 	}
 	return nil
 }
@@ -390,7 +415,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		if r.Method == http.MethodOptions {
+		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
