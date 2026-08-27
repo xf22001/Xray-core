@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -27,12 +28,24 @@ var (
 	upgrader          = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
+	connIDCounter uint64
 )
 
 type ClashRule struct {
 	Type    string `json:"type"`
 	Payload string `json:"payload"`
 	Proxy   string `json:"proxy"`
+}
+
+type TrackedConn struct {
+	ID          string                 `json:"id"`
+	Metadata    map[string]interface{} `json:"metadata"`
+	Upload      int64                  `json:"upload"`
+	Download    int64                  `json:"download"`
+	Start       time.Time              `json:"start"`
+	Chains      []string               `json:"chains"`
+	Rule        string                 `json:"rule"`
+	RulePayload string                 `json:"rulePayload"`
 }
 
 type ClashServer struct {
@@ -45,6 +58,8 @@ type ClashServer struct {
 	proxyTags    []string
 	rules        []ClashRule
 	delayHistory map[string]int32
+	activeConns  map[string]*TrackedConn
+	connMu       sync.RWMutex
 	mu           sync.RWMutex
 }
 
@@ -72,6 +87,7 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		proxyTags:    proxyTags,
 		rules:        rules,
 		delayHistory: make(map[string]int32),
+		activeConns:  make(map[string]*TrackedConn),
 	}
 
 	if len(proxyTags) > 0 {
@@ -93,7 +109,14 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		fileServer.ServeHTTP(w, r)
 	})
 
-	// 2. 基础配置与信息接口 (100% 对齐 sing-box configs.go)
+	// 2. 基础配置与元数据接口 (100% 对齐 sing-box)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			jsonResponse(w, map[string]string{"hello": "xray-core/nekoray"})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
 	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, map[string]interface{}{
 			"version": "xray-core/nekoray",
@@ -116,8 +139,11 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 	mux.HandleFunc("/connections", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleConnections(w, r)
 	})
+	mux.HandleFunc("/connections/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 
-	// 3. 节点与分组管理接口 (/proxies & /group)
+	// 3. 节点与分组接口 (/proxies & /group)
 	mux.HandleFunc("/proxies", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleProxies(w, r)
 	})
@@ -134,7 +160,21 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		jsonResponse(w, map[string]interface{}{"providers": map[string]interface{}{}})
 	})
 
-	// 4. 实时统计与日志接口 (同时支持 WebSocket 与 HTTP 流)
+	// 4. 其它辅助与哑接口 (防止 UI 报错)
+	mux.HandleFunc("/cache", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{})
+	})
+	mux.HandleFunc("/script", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{})
+	})
+	mux.HandleFunc("/profile", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{})
+	})
+	mux.HandleFunc("/dns/query", func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, map[string]interface{}{"Status": 0})
+	})
+
+	// 5. 实时流量与日志流接口
 	mux.HandleFunc("/traffic", func(w http.ResponseWriter, r *http.Request) {
 		cs.handleTraffic(w, r)
 	})
@@ -282,7 +322,87 @@ func (cs *ClashServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (cs *ClashServer) RegisterConnection(network, addr, rule, proxyTag string) (string, func(up, down int64)) {
+	id := fmt.Sprintf("conn_%d_%d", time.Now().UnixNano(), atomic.AddUint64(&connIDCounter, 1))
+	host, port, _ := net.SplitHostPort(addr)
+	if host == "" {
+		host = addr
+	}
+
+	tc := &TrackedConn{
+		ID: id,
+		Metadata: map[string]interface{}{
+			"network":         network,
+			"type":            "TCP",
+			"sourceIP":        "127.0.0.1",
+			"destinationIP":   host,
+			"sourcePort":      "1080",
+			"destinationPort": port,
+			"host":            host,
+			"dnsMode":         "normal",
+			"processPath":     "",
+		},
+		Upload:      0,
+		Download:    0,
+		Start:       time.Now(),
+		Chains:      []string{proxyTag},
+		Rule:        rule,
+		RulePayload: "",
+	}
+
+	cs.connMu.Lock()
+	cs.activeConns[id] = tc
+	cs.connMu.Unlock()
+
+	updateFunc := func(up, down int64) {
+		cs.connMu.Lock()
+		if conn, ok := cs.activeConns[id]; ok {
+			conn.Upload += up
+			conn.Download += down
+		}
+		cs.connMu.Unlock()
+	}
+
+	return id, updateFunc
+}
+
+func (cs *ClashServer) UnregisterConnection(id string) {
+	cs.connMu.Lock()
+	delete(cs.activeConns, id)
+	cs.connMu.Unlock()
+}
+
 func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		cs.connMu.Lock()
+		cs.activeConns = make(map[string]*TrackedConn)
+		cs.connMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	getSnapshot := func() map[string]interface{} {
+		tag := cs.GetSelectedTag()
+		if tag == "" {
+			tag = "proxy"
+		}
+		upTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", false)
+		downTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", false)
+
+		cs.connMu.RLock()
+		conns := make([]*TrackedConn, 0, len(cs.activeConns))
+		for _, c := range cs.activeConns {
+			conns = append(conns, c)
+		}
+		cs.connMu.RUnlock()
+
+		return map[string]interface{}{
+			"downloadTotal": downTotal,
+			"uploadTotal":   upTotal,
+			"connections":   conns,
+		}
+	}
+
 	if websocket.IsWebSocketUpgrade(r) {
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -296,17 +416,7 @@ func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request)
 		for {
 			select {
 			case <-ticker.C:
-				tag := cs.GetSelectedTag()
-				if tag == "" {
-					tag = "proxy"
-				}
-				upTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", false)
-				downTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", false)
-				if err := c.WriteJSON(map[string]interface{}{
-					"downloadTotal": downTotal,
-					"uploadTotal":   upTotal,
-					"connections":   []interface{}{},
-				}); err != nil {
+				if err := c.WriteJSON(getSnapshot()); err != nil {
 					return
 				}
 			case <-r.Context().Done():
@@ -314,21 +424,88 @@ func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	} else {
-		tag := cs.GetSelectedTag()
-		if tag == "" {
-			tag = "proxy"
-		}
-		upTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", false)
-		downTotal, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", false)
-
-		jsonResponse(w, map[string]interface{}{
-			"downloadTotal": downTotal,
-			"uploadTotal":   upTotal,
-			"connections":   []interface{}{},
-		})
+		jsonResponse(w, getSnapshot())
 	}
 }
 
+func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
+	cs.mu.RLock()
+	allTags := append([]string{}, cs.proxyTags...)
+	currentTag := cs.selectedTag
+	cs.mu.RUnlock()
+
+	if currentTag == "" && len(allTags) > 0 {
+		currentTag = allTags[0]
+		cs.SetSelectedTag(currentTag)
+	}
+
+	proxies := make(map[string]interface{})
+
+	// 1. "proxy" 选择器分组 (包含全部代理节点，完全对齐 nekobox/sing-box)
+	proxies["proxy"] = map[string]interface{}{
+		"name": "proxy",
+		"type": "Selector",
+		"now":  currentTag,
+		"all":  allTags,
+		"udp":  true,
+	}
+
+	// 2. "GLOBAL" 全局选择器分组
+	proxies["GLOBAL"] = map[string]interface{}{
+		"name": "GLOBAL",
+		"type": "Selector",
+		"now":  "proxy",
+		"all":  []string{"proxy", "DIRECT", "REJECT"},
+		"udp":  true,
+	}
+
+	cs.mu.RLock()
+	for _, tag := range allTags {
+		history := []map[string]interface{}{}
+		if delay, ok := cs.delayHistory[tag]; ok {
+			history = append(history, map[string]interface{}{"time": time.Now().Format(time.RFC3339), "delay": delay})
+		}
+		proxies[tag] = map[string]interface{}{
+			"name":    tag,
+			"type":    "Vless",
+			"udp":     true,
+			"history": history,
+		}
+	}
+	cs.mu.RUnlock()
+
+	proxies["DIRECT"] = map[string]interface{}{"name": "DIRECT", "type": "Direct"}
+	proxies["REJECT"] = map[string]interface{}{"name": "Reject"}
+
+	jsonResponse(w, map[string]interface{}{"proxies": proxies})
+}
+
+func (cs *ClashServer) handleProxyDetail(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/proxies/")
+	parts := strings.Split(path, "/")
+	name := parts[0]
+
+	// 1. 切换节点: PUT /proxies/proxy 或 PUT /proxies/GLOBAL {"name": "..."}
+	if r.Method == http.MethodPut && (name == "proxy" || name == "GLOBAL") {
+		var req struct{ Name string `json:"name"` }
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Name != "" {
+			if req.Name != "proxy" && req.Name != "DIRECT" && req.Name != "REJECT" {
+				cs.SetSelectedTag(req.Name)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+
+	// 2. 测速: GET /proxies/{name}/delay?url=...&timeout=...
+	if len(parts) > 1 && parts[1] == "delay" {
+		cs.handleDelay(w, r, name)
+		return
+	}
+
+	// 3. 节点详情
+	jsonResponse(w, map[string]interface{}{"name": name, "type": "Vless", "now": cs.GetSelectedTag()})
+}
 
 func (cs *ClashServer) handleGroups(w http.ResponseWriter, r *http.Request) {
 	cs.handleProxies(w, r)
@@ -353,7 +530,7 @@ func (cs *ClashServer) handleGroupDetail(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// 批量并行测试所有节点 (完全对齐 sing-box getGroupDelay 10并发设计)
+// 批量并行测试所有节点 (10并发设计)
 func (cs *ClashServer) handleGroupDelay(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	testURL := query.Get("url")
@@ -372,7 +549,6 @@ func (cs *ClashServer) handleGroupDelay(w http.ResponseWriter, r *http.Request) 
 	result := make(map[string]int32)
 	var resMu sync.Mutex
 
-	// 使用 10 并发 Goroutine 批量并行测速
 	semaphore := make(chan struct{}, 10)
 	var wg sync.WaitGroup
 
@@ -427,71 +603,6 @@ func (cs *ClashServer) handleGroupDelay(w http.ResponseWriter, r *http.Request) 
 
 	wg.Wait()
 	jsonResponse(w, result)
-}
-
-func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
-	cs.mu.RLock()
-	allTags := append([]string{}, cs.proxyTags...)
-	currentTag := cs.selectedTag
-	cs.mu.RUnlock()
-
-	if currentTag == "" && len(allTags) > 0 {
-		currentTag = allTags[0]
-		cs.SetSelectedTag(currentTag)
-	}
-
-	proxies := make(map[string]interface{})
-	proxies["GLOBAL"] = map[string]interface{}{
-		"name": "GLOBAL",
-		"type": "Selector",
-		"now":  currentTag,
-		"all":  allTags,
-	}
-
-	cs.mu.RLock()
-	for _, tag := range allTags {
-		history := []map[string]interface{}{}
-		if delay, ok := cs.delayHistory[tag]; ok {
-			history = append(history, map[string]interface{}{"time": time.Now().Format(time.RFC3339), "delay": delay})
-		}
-		proxies[tag] = map[string]interface{}{
-			"name":    tag,
-			"type":    "Vless",
-			"udp":     true,
-			"history": history,
-		}
-	}
-	cs.mu.RUnlock()
-
-	proxies["DIRECT"] = map[string]interface{}{"name": "DIRECT", "type": "Direct"}
-	proxies["REJECT"] = map[string]interface{}{"name": "REJECT", "type": "Reject"}
-
-	jsonResponse(w, map[string]interface{}{"proxies": proxies})
-}
-
-func (cs *ClashServer) handleProxyDetail(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/proxies/")
-	parts := strings.Split(path, "/")
-	name := parts[0]
-
-	// 1. 切换节点: PUT /proxies/GLOBAL {"name": "..."}
-	if r.Method == http.MethodPut && name == "GLOBAL" {
-		var req struct{ Name string `json:"name"` }
-		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
-			cs.SetSelectedTag(req.Name)
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-	}
-
-	// 2. 测速: GET /proxies/{name}/delay?url=...&timeout=...
-	if len(parts) > 1 && parts[1] == "delay" {
-		cs.handleDelay(w, r, name)
-		return
-	}
-
-	// 3. 节点详情
-	jsonResponse(w, map[string]interface{}{"name": name, "type": "Vless", "now": cs.GetSelectedTag()})
 }
 
 func (cs *ClashServer) handleDelay(w http.ResponseWriter, r *http.Request, name string) {
