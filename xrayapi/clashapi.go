@@ -160,7 +160,7 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 		jsonResponse(w, map[string]interface{}{"providers": map[string]interface{}{}})
 	})
 
-	// 4. 其它辅助与哑接口 (防止 UI 报错)
+	// 4. 其它辅助接口
 	mux.HandleFunc("/cache", func(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, map[string]interface{}{})
 	})
@@ -197,6 +197,13 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 	go server.Serve(listener)
 
 	activeClashServer = cs
+
+	// 启动 2 秒后自动在后台触发 auto select，选择并切换到最快最稳的代理节点
+	go func() {
+		time.Sleep(2 * time.Second)
+		cs.TriggerStartupAutoSelect()
+	}()
+
 	return cs, nil
 }
 
@@ -245,10 +252,8 @@ func (cs *ClashServer) handleConfigs(w http.ResponseWriter, r *http.Request) {
 			Mode     string `json:"mode"`
 			LogLevel string `json:"log-level"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
-			if req.Mode != "" {
-				cs.SetMode(req.Mode)
-			}
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Mode != "" {
+			cs.SetMode(req.Mode)
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -287,6 +292,16 @@ func (cs *ClashServer) handleRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cs *ClashServer) handleMemory(w http.ResponseWriter, r *http.Request) {
+	sendMem := func(c *websocket.Conn) error {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		inuse := m.Alloc
+		return c.WriteJSON(map[string]uint64{
+			"inuse":   inuse,
+			"oslimit": 0,
+		})
+	}
+
 	if websocket.IsWebSocketUpgrade(r) {
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -294,18 +309,17 @@ func (cs *ClashServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 		}
 		defer c.Close()
 
+		if err := sendMem(c); err != nil {
+			return
+		}
+
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 
 		for {
 			select {
 			case <-ticker.C:
-				var m runtime.MemStats
-				runtime.ReadMemStats(&m)
-				if err := c.WriteJSON(map[string]uint64{
-					"inuse":   m.Alloc,
-					"oslimit": 0,
-				}); err != nil {
+				if err := sendMem(c); err != nil {
 					return
 				}
 			case <-r.Context().Done():
@@ -328,11 +342,14 @@ func (cs *ClashServer) RegisterConnection(network, addr, rule, proxyTag string) 
 	if host == "" {
 		host = addr
 	}
+	if port == "" {
+		port = "80"
+	}
 
 	tc := &TrackedConn{
 		ID: id,
 		Metadata: map[string]interface{}{
-			"network":         network,
+			"network":         strings.ToUpper(network),
 			"type":            "TCP",
 			"sourceIP":        "127.0.0.1",
 			"destinationIP":   host,
@@ -396,9 +413,13 @@ func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request)
 		}
 		cs.connMu.RUnlock()
 
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+
 		return map[string]interface{}{
 			"downloadTotal": downTotal,
 			"uploadTotal":   upTotal,
+			"memory":        m.Alloc,
 			"connections":   conns,
 		}
 	}
@@ -409,6 +430,8 @@ func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		defer c.Close()
+
+		_ = c.WriteJSON(getSnapshot())
 
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -428,6 +451,23 @@ func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+func detectProxyType(tag string) string {
+	lower := strings.ToLower(tag)
+	if strings.Contains(lower, "vmess") || strings.Contains(lower, "vms") {
+		return "VMess"
+	}
+	if strings.Contains(lower, "ss") || strings.Contains(lower, "shadowsocks") {
+		return "Shadowsocks"
+	}
+	if strings.Contains(lower, "hysteria") || strings.Contains(lower, "hyt") || strings.Contains(lower, "hy2") {
+		return "Hysteria2"
+	}
+	if strings.Contains(lower, "trojan") {
+		return "Trojan"
+	}
+	return "VLESS"
+}
+
 func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
 	cs.mu.RLock()
 	allTags := append([]string{}, cs.proxyTags...)
@@ -441,24 +481,39 @@ func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
 
 	proxies := make(map[string]interface{})
 
-	// 1. "proxy" 选择器分组 (包含全部代理节点，完全对齐 nekobox/sing-box)
+	// 1. "proxy" Selector
 	proxies["proxy"] = map[string]interface{}{
-		"name": "proxy",
-		"type": "Selector",
-		"now":  currentTag,
-		"all":  allTags,
-		"udp":  true,
+		"name":    "proxy",
+		"type":    "Selector",
+		"now":     currentTag,
+		"all":     append([]string{"auto"}, allTags...),
+		"udp":     true,
+		"history": []interface{}{},
 	}
 
-	// 2. "GLOBAL" 全局选择器分组
+	// 2. "auto" URLTest
+	proxies["auto"] = map[string]interface{}{
+		"name":    "auto",
+		"type":    "URLTest",
+		"now":     currentTag,
+		"all":     allTags,
+		"udp":     true,
+		"history": []interface{}{},
+	}
+
+	// 3. "GLOBAL" Fallback
+	globalAll := append([]string{"proxy"}, allTags...)
+	globalAll = append(globalAll, "auto")
 	proxies["GLOBAL"] = map[string]interface{}{
-		"name": "GLOBAL",
-		"type": "Selector",
-		"now":  "proxy",
-		"all":  []string{"proxy", "DIRECT", "REJECT"},
-		"udp":  true,
+		"name":    "GLOBAL",
+		"type":    "Fallback",
+		"now":     "proxy",
+		"all":     globalAll,
+		"udp":     true,
+		"history": []interface{}{},
 	}
 
+	// 4. Detail Nodes
 	cs.mu.RLock()
 	for _, tag := range allTags {
 		history := []map[string]interface{}{}
@@ -467,15 +522,12 @@ func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
 		}
 		proxies[tag] = map[string]interface{}{
 			"name":    tag,
-			"type":    "Vless",
+			"type":    detectProxyType(tag),
 			"udp":     true,
 			"history": history,
 		}
 	}
 	cs.mu.RUnlock()
-
-	proxies["DIRECT"] = map[string]interface{}{"name": "DIRECT", "type": "Direct"}
-	proxies["REJECT"] = map[string]interface{}{"name": "Reject"}
 
 	jsonResponse(w, map[string]interface{}{"proxies": proxies})
 }
@@ -485,11 +537,10 @@ func (cs *ClashServer) handleProxyDetail(w http.ResponseWriter, r *http.Request)
 	parts := strings.Split(path, "/")
 	name := parts[0]
 
-	// 1. 切换节点: PUT /proxies/proxy 或 PUT /proxies/GLOBAL {"name": "..."}
-	if r.Method == http.MethodPut && (name == "proxy" || name == "GLOBAL") {
+	if r.Method == http.MethodPut && (name == "proxy" || name == "GLOBAL" || name == "auto") {
 		var req struct{ Name string `json:"name"` }
 		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Name != "" {
-			if req.Name != "proxy" && req.Name != "DIRECT" && req.Name != "REJECT" {
+			if req.Name != "proxy" && req.Name != "auto" {
 				cs.SetSelectedTag(req.Name)
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -497,14 +548,21 @@ func (cs *ClashServer) handleProxyDetail(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	// 2. 测速: GET /proxies/{name}/delay?url=...&timeout=...
 	if len(parts) > 1 && parts[1] == "delay" {
 		cs.handleDelay(w, r, name)
 		return
 	}
 
-	// 3. 节点详情
-	jsonResponse(w, map[string]interface{}{"name": name, "type": "Vless", "now": cs.GetSelectedTag()})
+	pType := "VLESS"
+	if name == "proxy" || name == "GLOBAL" {
+		pType = "Selector"
+	} else if name == "auto" {
+		pType = "URLTest"
+	} else {
+		pType = detectProxyType(name)
+	}
+
+	jsonResponse(w, map[string]interface{}{"name": name, "type": pType, "now": cs.GetSelectedTag()})
 }
 
 func (cs *ClashServer) handleGroups(w http.ResponseWriter, r *http.Request) {
@@ -516,7 +574,6 @@ func (cs *ClashServer) handleGroupDetail(w http.ResponseWriter, r *http.Request)
 	parts := strings.Split(path, "/")
 	name := parts[0]
 
-	// 响应 /group/{name}/delay 测速指令（UI 闪电图标批量并发测速）
 	if len(parts) > 1 && parts[1] == "delay" {
 		cs.handleGroupDelay(w, r)
 		return
@@ -530,7 +587,6 @@ func (cs *ClashServer) handleGroupDetail(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// 批量并行测试所有节点 (10并发设计)
 func (cs *ClashServer) handleGroupDelay(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	testURL := query.Get("url")
@@ -661,6 +717,16 @@ func (cs *ClashServer) handleDelay(w http.ResponseWriter, r *http.Request, name 
 }
 
 func (cs *ClashServer) handleTraffic(w http.ResponseWriter, r *http.Request) {
+	sendTraffic := func(c *websocket.Conn) error {
+		tag := cs.GetSelectedTag()
+		if tag == "" {
+			tag = "proxy"
+		}
+		up, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", true)
+		down, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", true)
+		return c.WriteJSON(map[string]int64{"up": up, "down": down})
+	}
+
 	if websocket.IsWebSocketUpgrade(r) {
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -668,19 +734,17 @@ func (cs *ClashServer) handleTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 		defer c.Close()
 
+		if err := sendTraffic(c); err != nil {
+			return
+		}
+
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 
 		for {
 			select {
 			case <-ticker.C:
-				tag := cs.GetSelectedTag()
-				if tag == "" {
-					tag = "proxy"
-				}
-				up, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>uplink", true)
-				down, _ := GetNekoStats(cs.instance, "outbound>>>"+tag+">>>traffic>>>downlink", true)
-				if err := c.WriteJSON(map[string]int64{"up": up, "down": down}); err != nil {
+				if err := sendTraffic(c); err != nil {
 					return
 				}
 			case <-r.Context().Done():
@@ -730,13 +794,11 @@ func (cs *ClashServer) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		defer c.Close()
 
-		// 1. 发送初始日志提示
 		_ = c.WriteJSON(map[string]string{
 			"type":    "info",
 			"payload": fmt.Sprintf("[Xray] Core initialized, %d proxy outbounds and %d rules loaded", len(cs.proxyTags), len(cs.rules)),
 		})
 
-		// 2. 尝试从 neko.log 持续读取最新日志推送
 		var lastPos int64 = 0
 		if info, err := os.Stat("neko.log"); err == nil {
 			if info.Size() > 4096 {
@@ -853,6 +915,119 @@ func corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+type CountedConn struct {
+	net.Conn
+	id         string
+	updateFunc func(up, down int64)
+}
+
+func (c *CountedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.updateFunc(0, int64(n))
+	}
+	return n, err
+}
+
+func (c *CountedConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if n > 0 {
+		c.updateFunc(int64(n), 0)
+	}
+	return n, err
+}
+
+func (c *CountedConn) Close() error {
+	if activeClashServer != nil {
+		activeClashServer.UnregisterConnection(c.id)
+	}
+	return c.Conn.Close()
+}
+
+func WrapTrackedConn(conn net.Conn, network, addr, rule, tag string) net.Conn {
+	if activeClashServer == nil {
+		return conn
+	}
+	if tag == "" {
+		tag = activeClashServer.GetSelectedTag()
+	}
+	id, updateFunc := activeClashServer.RegisterConnection(network, addr, rule, tag)
+	return &CountedConn{
+		Conn:       conn,
+		id:         id,
+		updateFunc: updateFunc,
+	}
+}
+
+func (cs *ClashServer) TriggerStartupAutoSelect() {
+	tags := cs.proxyTags
+	if len(tags) == 0 {
+		return
+	}
+
+	fmt.Printf("[ClashAPI] Triggering background URLTest startup auto-select for %d nodes...\n", len(tags))
+	semaphore := make(chan struct{}, 10)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	bestTag := ""
+	var lowestDelay int32 = 999999
+
+	for _, tag := range tags {
+		wg.Add(1)
+		go func(nodeTag string) {
+			defer wg.Done()
+			semaphore <- struct{}{}
+			defer func() { <-semaphore }()
+
+			client := &http.Client{
+				Timeout: 3 * time.Second,
+				Transport: &http.Transport{
+					TLSHandshakeTimeout:   2 * time.Second,
+					ResponseHeaderTimeout: 3 * time.Second,
+					DisableKeepAlives:     true,
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						return DialOutboundContext(cs.instance, ctx, nodeTag, network, addr)
+					},
+				},
+			}
+
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			req, err := http.NewRequestWithContext(ctx, "GET", "https://www.gstatic.com/generate_204", nil)
+			if err != nil {
+				return
+			}
+
+			resp, err := client.Do(req)
+			if err != nil {
+				return
+			}
+			_ = resp.Body.Close()
+
+			delay := int32(time.Since(start).Milliseconds())
+			if delay <= 0 {
+				delay = 1
+			}
+
+			mu.Lock()
+			cs.delayHistory[nodeTag] = delay
+			if delay < lowestDelay {
+				lowestDelay = delay
+				bestTag = nodeTag
+			}
+			mu.Unlock()
+		}(tag)
+	}
+	wg.Wait()
+
+	if bestTag != "" {
+		cs.SetSelectedTag(bestTag)
+		fmt.Printf("[ClashAPI] Startup auto-select chose fastest node: %s (%dms)\n", bestTag, lowestDelay)
+	}
 }
 
 func init() {

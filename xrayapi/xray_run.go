@@ -88,20 +88,26 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 		if target == "" {
 			target = "proxy"
 		}
+		if target == "block" {
+			target = "reject"
+		}
+
+		if len(r.Domain) == 0 && len(r.IP) == 0 && r.Network != "" {
+			// 默认 / Match 兜底规则 (对齐 sing-box default/Match 规则)
+			rules = append(rules, ClashRule{Type: "Match", Payload: "", Proxy: target})
+			continue
+		}
+
 		for _, d := range r.Domain {
 			rules = append(rules, ClashRule{Type: "Domain", Payload: d, Proxy: target})
 		}
 		for _, ip := range r.IP {
 			rules = append(rules, ClashRule{Type: "IPCIDR", Payload: ip, Proxy: target})
 		}
-		if r.Network != "" {
-			rules = append(rules, ClashRule{Type: "Network", Payload: r.Network, Proxy: target})
-		}
 	}
 
 	addr := rawCfg.Experimental.ClashAPI.ExternalController
 	if addr == "" {
-		// 如果未配置 external_controller，说明该配置没有启用 Clash API（例如测速实例等），则不启动面板
 		return instance, nil
 	}
 	uiPath := rawCfg.Experimental.ClashAPI.ExternalUI
@@ -150,7 +156,8 @@ func DialOutboundContext(instance *core.Instance, ctx context.Context, tag strin
 	} else {
 		readerOpt = cnc.ConnectionOutputMultiUDP(link.Reader)
 	}
-	return cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), readerOpt), nil
+	rawConn := cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), readerOpt)
+	return WrapTrackedConn(rawConn, network, addr, "Match", tag), nil
 }
 
 // GetNekoStats reads a stats counter of the instance.
