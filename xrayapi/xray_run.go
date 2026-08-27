@@ -3,6 +3,7 @@ package xrayapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -33,6 +34,47 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 		_ = instance.Close()
 		return nil, errors.New("start instance: " + err.Error())
 	}
+
+	// 自动并在 Xray 核心内原生启动 Clash API REST 服务与 Web UI
+	var rawCfg struct {
+		Outbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+		} `json:"outbounds"`
+		Experimental struct {
+			ClashAPI struct {
+				ExternalController    string `json:"external_controller"`
+				ExternalUI            string `json:"external_ui"`
+				ExternalUIDownloadURL string `json:"external_ui_download_url"`
+				Secret                string `json:"secret"`
+			} `json:"clash_api"`
+		} `json:"experimental"`
+	}
+	_ = json.Unmarshal(nekoConfigContent, &rawCfg)
+
+	var proxyTags []string
+	for _, ob := range rawCfg.Outbounds {
+		if ob.Tag != "direct" && ob.Tag != "block" && ob.Tag != "dns-out" {
+			proxyTags = append(proxyTags, ob.Tag)
+		}
+	}
+
+	addr := rawCfg.Experimental.ClashAPI.ExternalController
+	if addr == "" {
+		// 如果未配置 external_controller，说明该配置没有启用 Clash API（例如测速实例等），则不启动面板
+		return instance, nil
+	}
+	uiPath := rawCfg.Experimental.ClashAPI.ExternalUI
+	if uiPath == "" {
+		uiPath = "ui"
+	}
+	downloadURL := rawCfg.Experimental.ClashAPI.ExternalUIDownloadURL
+	if downloadURL == "" {
+		downloadURL = "https://mirror.ghproxy.com/https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
+	}
+
+	go StartClashServer(instance, addr, uiPath, downloadURL, proxyTags)
+
 	return instance, nil
 }
 

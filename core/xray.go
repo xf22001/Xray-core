@@ -19,6 +19,8 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet"
 )
+var OnInstanceClose func()
+
 
 // Server is an instance of Xray. At any time, there must be at most one Server instance running.
 type Server interface {
@@ -259,6 +261,9 @@ func (s *Instance) Type() interface{} {
 
 // Close shutdown the Xray instance.
 func (s *Instance) Close() error {
+	if OnInstanceClose != nil {
+		OnInstanceClose()
+	}
 	s.statusLock.Lock()
 	defer s.statusLock.Unlock()
 
