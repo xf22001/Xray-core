@@ -119,8 +119,15 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 		downloadURL = "https://mirror.ghproxy.com/https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
 	}
 
+	proxyProtocols := make(map[string]string)
+	for _, ob := range rawCfg.Outbounds {
+		if ob.Tag != "" && ob.Protocol != "" {
+			proxyProtocols[ob.Tag] = ob.Protocol
+		}
+	}
+
 	secret := rawCfg.Experimental.ClashAPI.Secret
-	go StartClashServer(instance, addr, uiPath, downloadURL, secret, proxyTags, rules)
+	go StartClashServer(instance, addr, uiPath, downloadURL, secret, proxyTags, proxyProtocols, rules)
 
 	return instance, nil
 }

@@ -2,7 +2,6 @@ package xrayapi
 
 import (
 	"archive/zip"
-	// "bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -29,9 +28,9 @@ import (
 )
 
 var (
-	activeClashServer *ClashServer
-	clashMu           sync.Mutex
-	upgrader          = websocket.Upgrader{
+	activeClashServerVal atomic.Pointer[ClashServer]
+	clashMu              sync.Mutex
+	upgrader             = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
 	connIDCounter uint64
@@ -69,30 +68,31 @@ func (tc *TrackedConn) MarshalJSON() ([]byte, error) {
 }
 
 type ClashServer struct {
-	server        *http.Server
-	instance      *core.Instance
-	addr          string
-	uiPath        string
-	secret        string
-	selectedTag   string
-	mode          string
-	proxyTags     []string
-	rules         []ClashRule
-	delayHistory  map[string]int32
-	activeConns   map[string]*TrackedConn
-	uploadTotal   atomic.Int64
-	downloadTotal atomic.Int64
-	connMu        sync.RWMutex
-	mu            sync.RWMutex
+	server         *http.Server
+	instance       *core.Instance
+	addr           string
+	uiPath         string
+	secret         string
+	selectedTagVal atomic.Pointer[string]
+	mode           string
+	proxyTags      []string
+	proxyProtocols map[string]string
+	rules          []ClashRule
+	delayHistory   map[string]int32
+	activeConns    map[string]*TrackedConn
+	uploadTotal    atomic.Int64
+	downloadTotal  atomic.Int64
+	connMu         sync.RWMutex
+	mu             sync.RWMutex
 }
 
-func StartClashServer(instance *core.Instance, addr string, uiPath string, downloadURL string, secret string, proxyTags []string, rules []ClashRule) (*ClashServer, error) {
+func StartClashServer(instance *core.Instance, addr string, uiPath string, downloadURL string, secret string, proxyTags []string, proxyProtocols map[string]string, rules []ClashRule) (*ClashServer, error) {
 	clashMu.Lock()
 	defer clashMu.Unlock()
 
-	if activeClashServer != nil {
-		activeClashServer.Close()
-		activeClashServer = nil
+	if prev := activeClashServerVal.Load(); prev != nil {
+		prev.Close()
+		activeClashServerVal.Store(nil)
 	}
 
 	if addr == "" {
@@ -103,18 +103,20 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 	}
 
 	cs := &ClashServer{
-		instance:     instance,
-		addr:         addr,
-		uiPath:       uiPath,
-		secret:       secret,
-		mode:         "rule",
-		proxyTags:    proxyTags,
-		rules:        rules,
-		delayHistory: make(map[string]int32),
-		activeConns:  make(map[string]*TrackedConn),
+		instance:       instance,
+		addr:           addr,
+		uiPath:         uiPath,
+		secret:         secret,
+		mode:           "rule",
+		proxyTags:      proxyTags,
+		proxyProtocols: proxyProtocols,
+		rules:          rules,
+		delayHistory:   make(map[string]int32),
+		activeConns:    make(map[string]*TrackedConn),
 	}
 
-	cs.selectedTag = "auto"
+	defaultTag := "auto"
+	cs.selectedTagVal.Store(&defaultTag)
 
 	go cs.checkAndDownloadUI(downloadURL)
 
@@ -190,11 +192,11 @@ func StartClashServer(instance *core.Instance, addr string, uiPath string, downl
 	if err != nil {
 		return nil, err
 	}
-	fmt.Printf("[ClashAPI] Listening at http://%s\\n", addr)
+	fmt.Printf("[ClashAPI] Listening at http://%s\n", addr)
 	go server.Serve(listener)
 
-	activeClashServer = cs
-	globalLogHub.logPath = "neko.log"
+	activeClashServerVal.Store(cs)
+	_ = globalLogHub.SetLogPath("neko.log")
 	common_log.RegisterHandler(globalLogHub)
 
 	core.WrapTrackedLink = WrapTrackedLink
@@ -214,7 +216,7 @@ func (cs *ClashServer) Close() {
 	if cs.server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		cs.server.Shutdown(ctx)
+		_ = cs.server.Shutdown(ctx)
 	}
 }
 
@@ -231,15 +233,14 @@ func (cs *ClashServer) SetMode(mode string) {
 }
 
 func (cs *ClashServer) GetSelectedTag() string {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
-	return cs.selectedTag
+	if p := cs.selectedTagVal.Load(); p != nil {
+		return *p
+	}
+	return "auto"
 }
 
 func (cs *ClashServer) SetSelectedTag(tag string) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	cs.selectedTag = tag
+	cs.selectedTagVal.Store(&tag)
 }
 
 func (cs *ClashServer) corsAndAuthMiddleware(next http.Handler) http.Handler {
@@ -285,13 +286,10 @@ func (cs *ClashServer) handleConfigs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cs *ClashServer) handleRules(w http.ResponseWriter, r *http.Request) {
-	cs.mu.RLock()
-	rules := cs.rules
-	cs.mu.RUnlock()
-	jsonResponse(w, map[string]interface{}{"rules": rules})
+	jsonResponse(w, map[string]interface{}{"rules": cs.rules})
 }
 
-func (cs *ClashServer) getMemoryStats() uint64 {
+func (cs *ClashServer) getMemoryInUse() uint64 {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	mem := m.StackInuse + m.HeapInuse + m.HeapIdle - m.HeapReleased
@@ -299,6 +297,13 @@ func (cs *ClashServer) getMemoryStats() uint64 {
 		mem = m.Alloc
 	}
 	return mem
+}
+
+func (cs *ClashServer) getMemoryStats() map[string]uint64 {
+	return map[string]uint64{
+		"inuse":   cs.getMemoryInUse(),
+		"oslimit": 0,
+	}
 }
 
 func (cs *ClashServer) handleMemory(w http.ResponseWriter, r *http.Request) {
@@ -309,15 +314,13 @@ func (cs *ClashServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 		}
 		defer c.Close()
 		for {
-			mem := cs.getMemoryStats()
-			if err := c.WriteJSON(map[string]uint64{"inuse": mem, "oslimit": 0}); err != nil {
+			if err := c.WriteJSON(cs.getMemoryStats()); err != nil {
 				return
 			}
-			time.Sleep(time.Second)
+			time.Sleep(1 * time.Second)
 		}
 	} else {
-		mem := cs.getMemoryStats()
-		jsonResponse(w, map[string]uint64{"inuse": mem, "oslimit": 0})
+		jsonResponse(w, cs.getMemoryStats())
 	}
 }
 
@@ -423,7 +426,7 @@ func (cs *ClashServer) handleConnections(w http.ResponseWriter, r *http.Request)
 		return map[string]interface{}{
 			"downloadTotal": cs.downloadTotal.Load(),
 			"uploadTotal":   cs.uploadTotal.Load(),
-			"memory":        cs.getMemoryStats(),
+			"memory":        cs.getMemoryInUse(),
 			"connections":   conns,
 		}
 	}
@@ -475,8 +478,8 @@ func (cs *ClashServer) handleConnectionDetail(w http.ResponseWriter, r *http.Req
 func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
 	cs.mu.RLock()
 	allTags := append([]string{}, cs.proxyTags...)
-	currentTag := cs.selectedTag
 	cs.mu.RUnlock()
+	currentTag := cs.GetSelectedTag()
 
 	proxies := make(map[string]interface{})
 	proxies["proxy"] = map[string]interface{}{
@@ -512,7 +515,7 @@ func (cs *ClashServer) handleProxies(w http.ResponseWriter, r *http.Request) {
 		if d, ok := cs.delayHistory[tag]; ok {
 			h = append(h, map[string]interface{}{"time": time.Now().Format(time.RFC3339), "delay": d})
 		}
-		proxies[tag] = map[string]interface{}{"name": tag, "type": detectProxyType(tag), "udp": true, "history": h}
+		proxies[tag] = map[string]interface{}{"name": tag, "type": cs.detectProxyType(tag), "udp": true, "history": h}
 	}
 	cs.mu.RUnlock()
 
@@ -537,7 +540,7 @@ func (cs *ClashServer) handleProxyDetail(w http.ResponseWriter, r *http.Request)
 		cs.handleDelay(w, r, name)
 		return
 	}
-	pType := detectProxyType(name)
+	pType := cs.detectProxyType(name)
 	if name == "proxy" || name == "GLOBAL" {
 		pType = "Selector"
 	} else if name == "auto" {
@@ -636,124 +639,162 @@ func (cs *ClashServer) handleTraffic(w http.ResponseWriter, r *http.Request) {
 		for {
 			newUp := cs.uploadTotal.Load()
 			newDown := cs.downloadTotal.Load()
-			upSpeed := newUp - uploadTotal
-			downSpeed := newDown - downloadTotal
+			upDiff := newUp - uploadTotal
+			downDiff := newDown - downloadTotal
+			if upDiff < 0 {
+				upDiff = 0
+			}
+			if downDiff < 0 {
+				downDiff = 0
+			}
 			uploadTotal = newUp
 			downloadTotal = newDown
 
-			if err := c.WriteJSON(map[string]int64{"up": upSpeed, "down": downSpeed}); err != nil {
+			if err := c.WriteJSON(map[string]int64{"up": upDiff, "down": downDiff}); err != nil {
 				return
 			}
-			time.Sleep(time.Second)
+			time.Sleep(1 * time.Second)
 		}
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	flusher, isFlusher := w.(http.Flusher)
-	for {
-		newUp := cs.uploadTotal.Load()
-		newDown := cs.downloadTotal.Load()
-		upSpeed := newUp - uploadTotal
-		downSpeed := newDown - downloadTotal
-		uploadTotal = newUp
-		downloadTotal = newDown
-
-		data, err := json.Marshal(map[string]int64{"up": upSpeed, "down": downSpeed})
-		if err != nil {
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Transfer-Encoding", "chunked")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			jsonResponse(w, map[string]int64{"up": 0, "down": 0})
 			return
 		}
-		if _, err := fmt.Fprintf(w, "%s\\n", data); err != nil {
-			return
-		}
-		if isFlusher {
+		for {
+			newUp := cs.uploadTotal.Load()
+			newDown := cs.downloadTotal.Load()
+			upDiff := newUp - uploadTotal
+			downDiff := newDown - downloadTotal
+			if upDiff < 0 {
+				upDiff = 0
+			}
+			if downDiff < 0 {
+				downDiff = 0
+			}
+			uploadTotal = newUp
+			downloadTotal = newDown
+
+			data, _ := json.Marshal(map[string]int64{"up": upDiff, "down": downDiff})
+			w.Write(append(data, '\n'))
 			flusher.Flush()
+			time.Sleep(1 * time.Second)
 		}
-		time.Sleep(time.Second)
 	}
 }
 
 func (cs *ClashServer) handleLogs(w http.ResponseWriter, r *http.Request) {
+	ch, unsubscribe := globalLogHub.Subscribe()
+	defer unsubscribe()
+
 	if websocket.IsWebSocketUpgrade(r) {
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer c.Close()
-
-		ch, unsubscribe := globalLogHub.Subscribe()
-		defer unsubscribe()
-
 		for entry := range ch {
 			if err := c.WriteJSON(entry); err != nil {
 				return
 			}
 		}
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Transfer-Encoding", "chunked")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			return
+		}
+		for entry := range ch {
+			data, _ := json.Marshal(entry)
+			w.Write(append(data, '\n'))
+			flusher.Flush()
+		}
 	}
 }
 
 func (cs *ClashServer) checkAndDownloadUI(downloadURL string) {
-	if _, err := os.Stat(cs.uiPath); err == nil {
+	uiIndex := filepath.Join(cs.uiPath, "index.html")
+	if _, err := os.Stat(uiIndex); err == nil {
 		return
 	}
-	resp, _ := http.Get(downloadURL)
-	if resp != nil && resp.StatusCode == 200 {
-		defer resp.Body.Close()
-		tmpZip := filepath.Join(os.TempDir(), "ui.zip")
-		f, _ := os.Create(tmpZip)
-		io.Copy(f, resp.Body)
-		f.Close()
-		unzipToDir(tmpZip, cs.uiPath)
-		os.Remove(tmpZip)
+	_ = os.MkdirAll(cs.uiPath, 0755)
+	zipPath := filepath.Join(cs.uiPath, "ui.zip")
+	resp, err := http.Get(downloadURL)
+	if err != nil {
+		return
 	}
+	defer resp.Body.Close()
+
+	out, err := os.Create(zipPath)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(out, resp.Body)
+	_ = out.Close()
+
+	_ = unzip(zipPath, cs.uiPath)
+	_ = os.Remove(zipPath)
 }
 
-func unzipToDir(zipFile, destDir string) error {
-	r, err := zip.OpenReader(zipFile)
+func unzip(src, dest string) error {
+	r, err := zip.OpenReader(src)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	root := ""
-	if len(r.File) > 0 {
-		root = strings.Split(r.File[0].Name, "/")[0] + "/"
-	}
+
 	for _, f := range r.File {
-		name := strings.TrimPrefix(f.Name, root)
+		name := f.Name
+		parts := strings.Split(name, "/")
+		if len(parts) > 1 {
+			name = strings.Join(parts[1:], "/")
+		}
 		if name == "" {
 			continue
 		}
-		path := filepath.Join(destDir, name)
+		fpath := filepath.Join(dest, name)
 		if f.FileInfo().IsDir() {
-			os.MkdirAll(path, os.ModePerm)
+			_ = os.MkdirAll(fpath, os.ModePerm)
 			continue
 		}
-		os.MkdirAll(filepath.Dir(path), os.ModePerm)
-		dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+		if err = os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
+			return err
+		}
+		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
 		if err != nil {
-			continue
+			return err
 		}
-		src, err := f.Open()
+		rc, err := f.Open()
 		if err != nil {
-			dst.Close()
-			continue
+			outFile.Close()
+			return err
 		}
-		io.Copy(dst, src)
-		dst.Close()
-		src.Close()
+		_, err = io.Copy(outFile, rc)
+		outFile.Close()
+		rc.Close()
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 type TrackedReader struct {
-	reader  buf.Reader
-	onRead  func(n int64)
-	onClose func()
+	reader       buf.Reader
+	connUpload   *atomic.Int64
+	serverUpload *atomic.Int64
+	onClose      func()
 }
 
 func (r *TrackedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	mb, err := r.reader.ReadMultiBuffer()
 	if !mb.IsEmpty() {
-		r.onRead(int64(mb.Len()))
+		n := int64(mb.Len())
+		r.connUpload.Add(n)
+		r.serverUpload.Add(n)
 	}
 	if err != nil && r.onClose != nil {
 		r.onClose()
@@ -771,14 +812,17 @@ func (r *TrackedReader) Interrupt() {
 }
 
 type TrackedWriter struct {
-	writer  buf.Writer
-	onWrite func(n int64)
-	onClose func()
+	writer         buf.Writer
+	connDownload   *atomic.Int64
+	serverDownload *atomic.Int64
+	onClose        func()
 }
 
 func (w *TrackedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if !mb.IsEmpty() {
-		w.onWrite(int64(mb.Len()))
+		n := int64(mb.Len())
+		w.connDownload.Add(n)
+		w.serverDownload.Add(n)
 	}
 	err := w.writer.WriteMultiBuffer(mb)
 	if err != nil && w.onClose != nil {
@@ -798,7 +842,7 @@ func (w *TrackedWriter) Close() error {
 }
 
 func WrapTrackedLink(ctx context.Context, link *transport.Link, dest v2net.Destination, tag string) *transport.Link {
-	cs := activeClashServer
+	cs := GetActiveClashServer()
 	if cs == nil {
 		return link
 	}
@@ -829,20 +873,16 @@ func WrapTrackedLink(ctx context.Context, link *transport.Link, dest v2net.Desti
 
 	return &transport.Link{
 		Reader: &TrackedReader{
-			reader: link.Reader,
-			onRead: func(n int64) {
-				conn.Upload.Add(n)
-				cs.uploadTotal.Add(n)
-			},
-			onClose: closeConn,
+			reader:       link.Reader,
+			connUpload:   &conn.Upload,
+			serverUpload: &cs.uploadTotal,
+			onClose:      closeConn,
 		},
 		Writer: &TrackedWriter{
-			writer: link.Writer,
-			onWrite: func(n int64) {
-				conn.Download.Add(n)
-				cs.downloadTotal.Add(n)
-			},
-			onClose: closeConn,
+			writer:         link.Writer,
+			connDownload:   &conn.Download,
+			serverDownload: &cs.downloadTotal,
+			onClose:        closeConn,
 		},
 	}
 }
@@ -878,11 +918,35 @@ func (cs *ClashServer) TriggerStartupAutoSelect() {
 	wg.Wait()
 	if bestTag != "" {
 		cs.SetSelectedTag(bestTag)
-		fmt.Printf("[ClashAPI] Selected fastest: %s (%dms)\\n", bestTag, lowestDelay)
+		fmt.Printf("[ClashAPI] Selected fastest: %s (%dms)\n", bestTag, lowestDelay)
 	}
 }
 
-func detectProxyType(tag string) string {
+func (cs *ClashServer) detectProxyType(tag string) string {
+	if cs.proxyProtocols != nil {
+		if p, ok := cs.proxyProtocols[tag]; ok && p != "" {
+			switch strings.ToLower(p) {
+			case "vless":
+				return "VLESS"
+			case "vmess":
+				return "VMess"
+			case "shadowsocks":
+				return "Shadowsocks"
+			case "hysteria", "hysteria2", "hy2":
+				return "Hysteria2"
+			case "trojan":
+				return "Trojan"
+			case "wireguard":
+				return "WireGuard"
+			case "socks":
+				return "Socks5"
+			case "http":
+				return "HTTP"
+			default:
+				return strings.ToUpper(p)
+			}
+		}
+	}
 	l := strings.ToLower(tag)
 	if strings.Contains(l, "vmess") {
 		return "VMess"
@@ -910,17 +974,16 @@ func init() {
 		core.GetManualSelectorTag = nil
 		clashMu.Lock()
 		defer clashMu.Unlock()
-		if activeClashServer != nil {
-			activeClashServer.Close()
-			activeClashServer = nil
+		if cs := activeClashServerVal.Load(); cs != nil {
+			cs.Close()
+			activeClashServerVal.Store(nil)
 		}
+		globalLogHub.Close()
 	}
 }
 
 func GetActiveClashServer() *ClashServer {
-	clashMu.Lock()
-	defer clashMu.Unlock()
-	return activeClashServer
+	return activeClashServerVal.Load()
 }
 
 func (cs *ClashServer) GetConnectionsJSON() string {
@@ -947,6 +1010,7 @@ type LogHub struct {
 	mu          sync.RWMutex
 	subscribers map[chan LogEntry]bool
 	recentLogs  []LogEntry
+	file        *os.File
 	logPath     string
 }
 
@@ -955,12 +1019,33 @@ var globalLogHub = &LogHub{
 	recentLogs:  make([]LogEntry, 0, 200),
 }
 
+func (h *LogHub) SetLogPath(path string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.file != nil {
+		_ = h.file.Close()
+		h.file = nil
+	}
+	h.logPath = path
+	if path != "" {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			return err
+		}
+		h.file = f
+	}
+	return nil
+}
+
 func (h *LogHub) Handle(msg common_log.Message) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	s := "info"
 	severity := common_log.Severity_Info
+	msgStr := ""
+
 	if gm, ok := msg.(*common_log.GeneralMessage); ok {
 		severity = gm.Severity
 		switch gm.Severity {
@@ -973,9 +1058,15 @@ func (h *LogHub) Handle(msg common_log.Message) {
 		case common_log.Severity_Error:
 			s = "error"
 		}
+		if gm.Content != nil {
+			msgStr = fmt.Sprint(gm.Content)
+		} else {
+			msgStr = msg.String()
+		}
+	} else {
+		msgStr = msg.String()
 	}
 
-	msgStr := msg.String()
 	entry := LogEntry{Type: s, Payload: msgStr}
 
 	if len(h.recentLogs) >= 200 {
@@ -990,12 +1081,10 @@ func (h *LogHub) Handle(msg common_log.Message) {
 		}
 	}
 
-	if h.logPath != "" {
-		f, err := os.OpenFile(h.logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-		if err == nil {
-			fmt.Fprintf(f, "%s [%s] %s\\n", time.Now().Format("2006/01/02 15:04:05"), severity, msgStr)
-			f.Close()
-		}
+	formattedLine := fmt.Sprintf("%s [%s] %s\n", time.Now().Format("2006/01/02 15:04:05"), severity, msgStr)
+	fmt.Fprint(os.Stderr, formattedLine)
+	if h.file != nil {
+		fmt.Fprint(h.file, formattedLine)
 	}
 }
 
@@ -1022,11 +1111,21 @@ func (h *LogHub) Subscribe() (chan LogEntry, func()) {
 
 func (h *LogHub) Clear() {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.recentLogs = make([]LogEntry, 0, 200)
-	if h.logPath != "" {
-		_ = os.WriteFile(h.logPath, []byte{}, 0644)
+	if h.file != nil {
+		_ = h.file.Truncate(0)
+		_, _ = h.file.Seek(0, io.SeekStart)
 	}
-	h.mu.Unlock()
+}
+
+func (h *LogHub) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.file != nil {
+		_ = h.file.Close()
+		h.file = nil
+	}
 }
 
 func (cs *ClashServer) GetUploadTotal() int64 {
