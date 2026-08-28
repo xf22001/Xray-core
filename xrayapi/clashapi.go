@@ -847,6 +847,11 @@ func WrapTrackedLink(ctx context.Context, link *transport.Link, dest v2net.Desti
 		return link
 	}
 
+	inst := core.FromContext(ctx)
+	if inst != cs.instance {
+		return link
+	}
+
 	var closeOnce sync.Once
 	var unregisterFunc func()
 
