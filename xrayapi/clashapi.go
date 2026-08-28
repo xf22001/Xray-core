@@ -60,7 +60,7 @@ func (tc *TrackedConn) MarshalJSON() ([]byte, error) {
 		"metadata":    tc.Metadata,
 		"upload":      tc.Upload.Load(),
 		"download":    tc.Download.Load(),
-		"start":       tc.Start.Format(time.RFC3339Nano),
+		"start":       tc.Start.Format(time.RFC3339),
 		"chains":      tc.Chains,
 		"rule":        tc.Rule,
 		"rulePayload": tc.RulePayload,
