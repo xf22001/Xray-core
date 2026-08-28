@@ -6,6 +6,10 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 )
 
+type PriorityHandler interface {
+	IsPriority() bool
+}
+
 // Message is the interface for all log messages.
 type Message interface {
 	String() string
@@ -59,6 +63,14 @@ func (h *syncHandler) Handle(msg Message) {
 func (h *syncHandler) Set(handler Handler) {
 	h.Lock()
 	defer h.Unlock()
+
+	if h.Handler != nil {
+		if ph, ok := h.Handler.(PriorityHandler); ok && ph.IsPriority() {
+			if newPh, ok := handler.(PriorityHandler); !ok || !newPh.IsPriority() {
+				return
+			}
+		}
+	}
 
 	h.Handler = handler
 }

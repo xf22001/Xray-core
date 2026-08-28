@@ -21,7 +21,6 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet"
 )
-var OnInstanceClose func(instance *Instance)
 var GetManualSelectorTag func() string
 var WrapTrackedLink func(ctx context.Context, link *transport.Link, dest net.Destination, tag string) *transport.Link
 
@@ -265,9 +264,6 @@ func (s *Instance) Type() interface{} {
 
 // Close shutdown the Xray instance.
 func (s *Instance) Close() error {
-	if OnInstanceClose != nil {
-		OnInstanceClose(s)
-	}
 	s.statusLock.Lock()
 	defer s.statusLock.Unlock()
 

@@ -973,19 +973,19 @@ func jsonResponse(w http.ResponseWriter, data interface{}) {
 	json.NewEncoder(w).Encode(data)
 }
 
-func init() {
-	core.OnInstanceClose = func(instance *core.Instance) {
-		clashMu.Lock()
-		defer clashMu.Unlock()
-		cs := activeClashServerVal.Load()
-		if cs != nil && cs.instance == instance {
-			core.WrapTrackedLink = nil
-			core.GetManualSelectorTag = nil
-			cs.Close()
-			activeClashServerVal.Store(nil)
-			globalLogHub.Close()
-		}
+func CloseActiveClashServer() {
+	core.WrapTrackedLink = nil
+	core.GetManualSelectorTag = nil
+	clashMu.Lock()
+	defer clashMu.Unlock()
+	if cs := activeClashServerVal.Load(); cs != nil {
+		cs.Close()
+		activeClashServerVal.Store(nil)
 	}
+	globalLogHub.Close()
+}
+
+func init() {
 }
 
 func GetActiveClashServer() *ClashServer {
@@ -1132,6 +1132,10 @@ func (h *LogHub) Close() {
 		_ = h.file.Close()
 		h.file = nil
 	}
+}
+
+func (h *LogHub) IsPriority() bool {
+	return true
 }
 
 func (cs *ClashServer) GetUploadTotal() int64 {
