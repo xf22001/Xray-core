@@ -144,6 +144,8 @@ func (m *Manager) Close() error {
 		}
 	}
 
+	m.taggedHandlers = make(map[string]inbound.Handler)
+	m.untaggedHandlers = nil
 	if len(errs) > 0 {
 		return errors.New("failed to close all handlers").Base(errors.New(serial.Concat(errs...)))
 	}

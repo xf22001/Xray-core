@@ -75,6 +75,11 @@ func (m *Manager) Close() error {
 		errs = append(errs, h.Close())
 	}
 
+	m.taggedHandler = make(map[string]outbound.Handler)
+	m.untaggedHandlers = nil
+	m.defaultHandler = nil
+	m.tagsCache = &sync.Map{}
+
 	return errors.Combine(errs...)
 }
 

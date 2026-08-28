@@ -501,5 +501,15 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		log.Record(accessMessage)
 	}
 
+	if core.WrapTrackedLink != nil {
+		link = core.WrapTrackedLink(ctx, link, destination, handler.Tag())
+	}
 	handler.Dispatch(ctx, link)
+	// Wait for connection to close and ensure close actions execute
+	if c, ok := link.Writer.(common.Closable); ok {
+		_ = c.Close()
+	}
+	if c, ok := link.Reader.(common.Interruptible); ok {
+		c.Interrupt()
+	}
 }

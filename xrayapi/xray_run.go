@@ -119,7 +119,8 @@ func Create(nekoConfigContent []byte) (*core.Instance, error) {
 		downloadURL = "https://mirror.ghproxy.com/https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
 	}
 
-	go StartClashServer(instance, addr, uiPath, downloadURL, proxyTags, rules)
+	secret := rawCfg.Experimental.ClashAPI.Secret
+	go StartClashServer(instance, addr, uiPath, downloadURL, secret, proxyTags, rules)
 
 	return instance, nil
 }
@@ -158,9 +159,7 @@ func DialOutboundContext(instance *core.Instance, ctx context.Context, tag strin
 	}
 	
 	
-	// Track connections for internal probes (optional but good for consistency)
-	trackedLink := WrapTrackedLink(ctx, link, dest, tag)
-	return cnc.NewConnection(cnc.ConnectionInputMulti(trackedLink.Writer), readerOpt), nil
+	return cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), readerOpt), nil
 }
 
 // GetNekoStats reads a stats counter of the instance.
