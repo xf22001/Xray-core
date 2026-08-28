@@ -969,16 +969,17 @@ func jsonResponse(w http.ResponseWriter, data interface{}) {
 }
 
 func init() {
-	core.OnInstanceClose = func() {
-		core.WrapTrackedLink = nil
-		core.GetManualSelectorTag = nil
+	core.OnInstanceClose = func(instance *core.Instance) {
 		clashMu.Lock()
 		defer clashMu.Unlock()
-		if cs := activeClashServerVal.Load(); cs != nil {
+		cs := activeClashServerVal.Load()
+		if cs != nil && cs.instance == instance {
+			core.WrapTrackedLink = nil
+			core.GetManualSelectorTag = nil
 			cs.Close()
 			activeClashServerVal.Store(nil)
+			globalLogHub.Close()
 		}
-		globalLogHub.Close()
 	}
 }
 
